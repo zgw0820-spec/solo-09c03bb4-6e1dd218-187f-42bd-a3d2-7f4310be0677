@@ -35,6 +35,7 @@ class RequestRecord:
     length: int
     status: str
     prompt_token_ids: list[int]
+    constraints: dict | None = None
 
 
 class Store:
@@ -66,7 +67,8 @@ class Store:
                     seed INTEGER NOT NULL,
                     length INTEGER NOT NULL,
                     status TEXT NOT NULL,
-                    prompt_token_ids TEXT NOT NULL
+                    prompt_token_ids TEXT NOT NULL,
+                    constraints_json TEXT
                 );
                 CREATE TABLE IF NOT EXISTS tokens (
                     request_id TEXT NOT NULL,
@@ -85,19 +87,40 @@ class Store:
                 );
                 """
             )
+            # Lightweight migration for databases created before the
+            # phrase-constraint feature existed.
+            cols = {
+                r["name"] for r in self._conn.execute(
+                    "PRAGMA table_info(requests)"
+                ).fetchall()
+            }
+            if "constraints_json" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE requests ADD COLUMN constraints_json TEXT"
+                )
             self._conn.commit()
 
     # ------------------------------------------------------------------
     # Writes
     # ------------------------------------------------------------------
-    def create_request(self, prompt: str, seed: int, length: int) -> RequestRecord:
+    def create_request(
+        self,
+        prompt: str,
+        seed: int,
+        length: int,
+        constraints: dict | None = None,
+    ) -> RequestRecord:
         prompt_ids = encode(prompt)
+        constraints_json = (
+            json.dumps(constraints, ensure_ascii=False) if constraints else None
+        )
         with self._cond:
             cur = self._conn.execute(
                 "INSERT INTO requests (request_id, prompt, seed, length, "
-                "status, prompt_token_ids) VALUES (?, ?, ?, ?, ?, ?)",
+                "status, prompt_token_ids, constraints_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 ("", prompt, int(seed), int(length), STATUS_QUEUED,
-                 json.dumps(prompt_ids)),
+                 json.dumps(prompt_ids), constraints_json),
             )
             rowid = cur.lastrowid
             request_id = f"R{rowid:06d}"
@@ -107,7 +130,7 @@ class Store:
             )
             self._conn.commit()
         return RequestRecord(request_id, prompt, int(seed), int(length),
-                             STATUS_QUEUED, prompt_ids)
+                             STATUS_QUEUED, prompt_ids, constraints)
 
     def mark_status(self, request_id: str, status: str) -> None:
         with self._cond:
@@ -163,6 +186,15 @@ class Store:
             self._cond.notify_all()
 
     # ------------------------------------------------------------------
+    @staticmethod
+    def _record_from_row(row: sqlite3.Row) -> RequestRecord:
+        constraints_raw = row["constraints_json"] if "constraints_json" in row.keys() else None
+        constraints = json.loads(constraints_raw) if constraints_raw else None
+        return RequestRecord(
+            row["request_id"], row["prompt"], row["seed"], row["length"],
+            row["status"], json.loads(row["prompt_token_ids"]), constraints,
+        )
+
     def get_request(self, request_id: str) -> RequestRecord | None:
 
         with self._lock:
@@ -171,10 +203,7 @@ class Store:
             ).fetchone()
         if row is None:
             return None
-        return RequestRecord(
-            row["request_id"], row["prompt"], row["seed"], row["length"],
-            row["status"], json.loads(row["prompt_token_ids"]),
-        )
+        return self._record_from_row(row)
 
     def list_requests(self) -> list[RequestRecord]:
 
@@ -182,11 +211,7 @@ class Store:
             rows = self._conn.execute(
                 "SELECT * FROM requests ORDER BY rowid"
             ).fetchall()
-        return [
-            RequestRecord(r["request_id"], r["prompt"], r["seed"], r["length"],
-                          r["status"], json.loads(r["prompt_token_ids"]))
-            for r in rows
-        ]
+        return [self._record_from_row(r) for r in rows]
 
     def load_gen_state(self, request_id: str):
 

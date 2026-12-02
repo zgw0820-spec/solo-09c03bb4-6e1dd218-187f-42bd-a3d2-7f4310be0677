@@ -24,6 +24,11 @@ import threading
 
 import numpy as np
 
+from .constraints import (
+    ConstraintSet,
+    FeasibilityTable,
+    choose_constrained_token,
+)
 from .db import (
     FLUSH_EVERY,
     STATUS_DONE,
@@ -34,19 +39,25 @@ from .db import (
 )
 from .model import (
     RNNState,
+    VOCAB_SIZE,
     forward,
     load_weights,
-    step_batch,
 )
 
 log = logging.getLogger("scheduler")
+
+
+def _constraint_set_for(record) -> ConstraintSet | None:
+    """Rebuild the parsed constraint set from a stored request record."""
+    return ConstraintSet.from_payload(getattr(record, "constraints", None))
 
 
 class _Job:
     """In-memory bookkeeping for one active request."""
 
     def __init__(self, request_id: str, seed: int, length: int,
-                 prompt_token_ids: list[int]):
+                 prompt_token_ids: list[int],
+                 constraints: ConstraintSet | None = None):
         self.request_id = request_id
         self.length = length
         self.prompt_token_ids = list(prompt_token_ids)
@@ -57,6 +68,15 @@ class _Job:
         self.pending: list[int] = []
         self.done = False
         self.prompt_primed = False
+        # Phrase constraints. ``solver`` is None for unconstrained requests,
+        # which keep the exact baseline ``rng.choice(V, p=probs)`` path.
+        self.cs = constraints
+        self.solver: FeasibilityTable | None = (
+            FeasibilityTable(constraints, length)
+            if constraints is not None and not constraints.is_empty
+            else None
+        )
+        self.matcher = constraints.initial_state if constraints is not None else None
 
 
 class Scheduler:
@@ -99,8 +119,9 @@ class Scheduler:
                 # Marked running but never got a state: restart as queued.
                 self.store.mark_status(rec.request_id, STATUS_QUEUED)
                 continue
+            cs = _constraint_set_for(rec)
             job = _Job(rec.request_id, rec.seed, rec.length,
-                       rec.prompt_token_ids)
+                       rec.prompt_token_ids, constraints=cs)
             job.rng.bit_generator.state = self._restore_rng_state(
                 saved["rng_state"]
             )
@@ -108,6 +129,21 @@ class Scheduler:
             job.state.prev = np.array([saved["prev_id"]], dtype=np.int64)
             job.next_seq = saved["next_seq"]
             job.prompt_primed = True
+            # Rebuild the phrase-matcher state by replaying the durable
+            # generated prefix. Saved tokens are never recomputed; the
+            # matcher only needs their ids, so this restores exactly the
+            # constraint-tracking position at the last checkpoint.
+            if cs is not None and job.solver is not None:
+                matcher = cs.initial_state
+                for row in self.store.get_tokens(rec.request_id, 0):
+                    nxt = cs.advance(matcher, int(row["token_id"]))
+                    if nxt is None:
+                        raise RuntimeError(
+                            f"recovered token {row['token_id']} for "
+                            f"{rec.request_id} violates its stored constraints"
+                        )
+                    matcher = nxt
+                job.matcher = matcher
             # A hard crash can leave a fully-produced request still flagged
             # running (the final flush committed tokens but not the status).
             if job.next_seq > job.length:
@@ -115,8 +151,9 @@ class Scheduler:
                 self.store.mark_status(rec.request_id, STATUS_DONE)
                 continue
             self._jobs[rec.request_id] = job
-            log.info("recovered %s at seq %d/%d", rec.request_id,
-                     job.next_seq - 1, job.length)
+            log.info("recovered %s at seq %d/%d%s", rec.request_id,
+                     job.next_seq - 1, job.length,
+                     " (constrained)" if job.solver is not None else "")
 
     @staticmethod
     def _restore_rng_state(blob: np.ndarray) -> dict:
@@ -131,12 +168,14 @@ class Scheduler:
                 continue
             if rec.request_id in self._jobs:
                 continue
+            cs = _constraint_set_for(rec)
             job = _Job(rec.request_id, rec.seed, rec.length,
-                       rec.prompt_token_ids)
+                       rec.prompt_token_ids, constraints=cs)
             self._jobs[rec.request_id] = job
             self.store.mark_status(rec.request_id, STATUS_RUNNING)
-            log.info("picked up %s (length=%d, seed=%d)",
-                     rec.request_id, rec.length, rec.seed)
+            log.info("picked up %s (length=%d, seed=%d%s)",
+                     rec.request_id, rec.length, rec.seed,
+                     " constrained" if job.solver is not None else "")
 
     def _prime_jobs(self) -> None:
         for job in self._jobs.values():
@@ -189,12 +228,37 @@ class Scheduler:
         # Stable order (insertion order of the dict) so a given request
         # always occupies the same batch slot for its whole lifetime.
         states = [j.state for j in active]
-        rngs = [j.rng for j in active]
         batch_state = RNNState(
             hidden=np.concatenate([s.hidden for s in states], axis=0),
             prev=np.concatenate([s.prev for s in states], axis=0),
         )
-        ids = step_batch(self.weights, batch_state, rngs)
+        # One shared batched forward for the whole (possibly
+        # constraint-heterogeneous) batch. The contraction is shape
+        # independent, so every row is bit-identical to its solo run.
+        probs = forward(self.weights, batch_state)
+
+        ids = np.empty(len(active), dtype=np.int64)
+        for i, job in enumerate(active):
+            row_probs = probs[i]
+            if job.solver is None:
+                # Exact baseline path: one choice over the full vocabulary
+                # with the raw softmax probabilities.
+                ids[i] = int(job.rng.choice(VOCAB_SIZE, p=row_probs))
+                continue
+
+            # Number of tokens already produced (including unflushed ones
+            # in this tick window); the new token is generation index
+            # `already` (0-based), so after choosing it `remaining_after`
+            # tokens are still missing.
+            already = job.next_seq - 1 + len(job.pending)
+            remaining_after = job.length - already - 1
+            tid, new_matcher, _kept = choose_constrained_token(
+                row_probs, job.solver, job.matcher, remaining_after, job.rng
+            )
+            job.matcher = new_matcher
+            ids[i] = tid
+
+        batch_state.prev = ids
         for i, job in enumerate(active):
             job.state.hidden = batch_state.hidden[i:i + 1].copy()
             job.state.prev = batch_state.prev[i:i + 1].copy()

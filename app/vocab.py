@@ -27,6 +27,15 @@ _WORDS = [
     "run", "start", "stop", "save", "load", "one", "two", "three",
     "four", "five", "six", "seven", "eight", "nine", "ten", "first",
     "last", "next", "new", "old", "good", "small", "large",
+    # Duty-handover status vocabulary (appended: existing ids are stable).
+    # Used to compose the required / forbidden status phrases on the
+    # trial page, e.g. "shift handover complete" or "legacy deprecated".
+    "duty", "shift", "handover", "watch", "post", "roster", "status",
+    "all", "clear", "ready", "ok", "standby", "complete", "confirmed",
+    "verified", "acknowledged", "closed", "resolved", "escalate",
+    "incident", "ticket", "monitor", "report", "systems",
+    # Already-discontinued wording that handover continuations must avoid.
+    "legacy", "deprecated", "obsolete", "retired", "outdated", "unused",
 ]
 
 TOKEN_TO_ID = {tok: i for i, tok in enumerate(_WORDS)}
